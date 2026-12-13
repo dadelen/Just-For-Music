@@ -155,7 +155,7 @@ enum NetEaseLyricParser {
             guard !text.isEmpty else { return nil }
             let words = activeLabel.map { trimmedWords(line.words, prefixLength: $0.prefixLength) } ?? line.words
             let isHarmony = LyricLine.isParenthesizedVocal(text)
-            if !isHarmony, let split = trailingVocal(in: words),
+            if !isHarmony, let split = bracketedVocal(in: words),
                ordered(split.lead), ordered(split.harmony), let first = split.harmony.first {
                 return LyricLine(time: line.time, text: split.lead.map(\.text).joined(), words: split.lead,
                                  confirmedEnd: line.confirmedEnd, vocalRole: role,
@@ -192,10 +192,11 @@ enum NetEaseLyricParser {
 
     /// An independent marker keeps its timing. If both vocals share a marker,
     /// use the supplied interval for both parts.
-    private static func trailingVocal(in words: [LyricWord]) -> (lead: [LyricWord], harmony: [LyricWord])? {
+    private static func bracketedVocal(in words: [LyricWord]) -> (lead: [LyricWord], harmony: [LyricWord])? {
         let text = words.map(\.text).joined()
-        guard let boundary = LyricLine.trailingParenthesizedVocalStart(in: text) else { return nil }
-        let leadText = text[..<boundary]
+        let leading = LyricLine.leadingParenthesizedVocalEnd(in: text)
+        guard let boundary = leading ?? LyricLine.trailingParenthesizedVocalStart(in: text) else { return nil }
+        let leadText = leading == nil ? text[..<boundary] : text[boundary...]
         // Production credits commonly end with a parenthesized affiliation.
         guard leadText.contains(where: \.isLetter), !leadText.contains(":"), !leadText.contains("：") else { return nil }
         var remaining = boundary.utf16Offset(in: text)
@@ -205,15 +206,15 @@ enum NetEaseLyricParser {
                 remaining -= length
                 continue
             }
-            var lead = Array(words[..<index])
-            var harmony = Array(words[index...])
+            var before = Array(words[..<index])
+            var after = Array(words[index...])
             let split = String.Index(utf16Offset: remaining, in: word.text)
             let prefix = word.text[..<split]
             if !prefix.allSatisfy(\.isWhitespace) {
-                lead.append(LyricWord(text: String(prefix), start: word.start, end: word.end))
-                harmony[0] = LyricWord(text: String(word.text[split...]), start: word.start, end: word.end)
+                before.append(LyricWord(text: String(prefix), start: word.start, end: word.end))
+                after[0] = LyricWord(text: String(word.text[split...]), start: word.start, end: word.end)
             }
-            return (lead, harmony)
+            return leading == nil ? (before, after) : (after, before)
         }
         return nil
     }

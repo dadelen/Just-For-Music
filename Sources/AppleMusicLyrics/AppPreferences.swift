@@ -24,6 +24,40 @@ enum FloatingLyricsSpaceBehavior: String {
     case allSpaces
 }
 
+struct FloatingLyricsRelativePosition: Equatable, Sendable {
+    /// Horizontal normalized position in [0, 1] across the display's movable range.
+    var x: Double
+    /// Vertical normalized position in [0, 1] across the display's movable range.
+    var y: Double
+
+    static let centered = FloatingLyricsRelativePosition(x: 0.5, y: 0.5)
+
+    init(x: Double, y: Double) {
+        self.x = x.isFinite ? min(1, max(0, x)) : 0.5
+        self.y = y.isFinite ? min(1, max(0, y)) : 0.5
+    }
+
+    static func normalized(frame: NSRect, in visibleFrame: NSRect) -> FloatingLyricsRelativePosition {
+        let rangeX = max(0, visibleFrame.width - frame.width)
+        let rangeY = max(0, visibleFrame.height - frame.height)
+        let rx = rangeX > 0 ? Double((frame.minX - visibleFrame.minX) / rangeX) : 0.5
+        let ry = rangeY > 0 ? Double((frame.minY - visibleFrame.minY) / rangeY) : 0.5
+        return FloatingLyricsRelativePosition(x: rx, y: ry)
+    }
+
+    func resolvedFrame(size: NSSize, in visibleFrame: NSRect) -> NSRect {
+        let fittedWidth = min(visibleFrame.width, size.width)
+        let fittedHeight = min(visibleFrame.height, size.height)
+        let rangeX = max(0, visibleFrame.width - fittedWidth)
+        let rangeY = max(0, visibleFrame.height - fittedHeight)
+        let rawX = visibleFrame.minX + rangeX * CGFloat(x)
+        let rawY = visibleFrame.minY + rangeY * CGFloat(y)
+        let snappedX = min(visibleFrame.maxX - fittedWidth, max(visibleFrame.minX, (rawX * 2).rounded() / 2))
+        let snappedY = min(visibleFrame.maxY - fittedHeight, max(visibleFrame.minY, (rawY * 2).rounded() / 2))
+        return NSRect(x: snappedX, y: snappedY, width: fittedWidth, height: fittedHeight)
+    }
+}
+
 enum FloatingLyricsMode: String, CaseIterable {
     case vinyl, minimal
 
@@ -209,6 +243,7 @@ enum AppPreferences {
         static let vinylSize = "floatingLyrics.vinylSize"
         static let minimalSize = "floatingLyrics.minimalSize"
         static let framesByDisplay = "floatingLyrics.framesByDisplay"
+        static let relativePositionsByDisplay = "floatingLyrics.relativePositionsByDisplay"
         static let lastDisplay = "floatingLyrics.lastDisplay"
         static let menuBarActiveColor = "menuBarLyrics.activeColor"
         static let menuBarInactiveColor = "menuBarLyrics.inactiveColor"
@@ -272,6 +307,26 @@ enum AppPreferences {
     static var floatingLyricsFramesByDisplay: [String: String] {
         get { UserDefaults.standard.dictionary(forKey: Key.framesByDisplay) as? [String: String] ?? [:] }
         set { UserDefaults.standard.set(newValue, forKey: Key.framesByDisplay) }
+    }
+
+    static var floatingLyricsRelativePositionsByDisplay: [String: FloatingLyricsRelativePosition] {
+        get {
+            guard let raw = UserDefaults.standard.dictionary(forKey: Key.relativePositionsByDisplay) else {
+                return [:]
+            }
+            var result: [String: FloatingLyricsRelativePosition] = [:]
+            for (displayID, value) in raw {
+                guard let pair = value as? [Any], pair.count == 2 else { continue }
+                let components = pair.compactMap { ($0 as? NSNumber)?.doubleValue }
+                guard components.count == 2, components.allSatisfy(\.isFinite) else { continue }
+                result[displayID] = FloatingLyricsRelativePosition(x: components[0], y: components[1])
+            }
+            return result
+        }
+        set {
+            let encoded = newValue.mapValues { [$0.x, $0.y] }
+            UserDefaults.standard.set(encoded, forKey: Key.relativePositionsByDisplay)
+        }
     }
 
     static var floatingLyricsLastDisplay: String? {

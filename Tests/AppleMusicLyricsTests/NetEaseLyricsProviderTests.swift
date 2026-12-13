@@ -106,6 +106,16 @@ final class NetEaseLyricsProviderTests: XCTestCase {
         ])
     }
 
+    func testYRCSeparatesLeadingBracketHarmony() throws {
+        let document = try parse([
+            "code": 200,
+            "yrc": ["lyric": "[1000,3000](1000,1000,0)（回声）(2000,2000,0)主唱"]
+        ])
+        let line = try XCTUnwrap(document.lines.first)
+        XCTAssertEqual(line.words, [LyricWord(text: "主唱", start: 2, end: 4)])
+        XCTAssertEqual(line.harmonies.first?.words, [LyricWord(text: "（回声）", start: 1, end: 2)])
+    }
+
     func testYRCUsesAbsoluteWordTimingsAndAlignsTranslationsWithoutShifting() throws {
         let data: [String: Any] = [
             "code": 200,

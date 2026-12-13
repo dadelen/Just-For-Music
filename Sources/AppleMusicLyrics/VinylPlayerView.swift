@@ -25,6 +25,7 @@ final class VinylPlayerView: NSView {
     private var visible = false
     private var trackIdentity: String?
     private var rotationSpeed: Float = 1
+    private var tempoEnvelope: VinylTempoEnvelope?
     private var geometry: VinylTonearmGeometry?
     private var playbackClock = VinylPlaybackClock()
     private var cueHoldPosition: TimeInterval?
@@ -191,26 +192,41 @@ final class VinylPlayerView: NSView {
         }
     }
 
+    /// Lyric-derived rhythm curve for the current song; nil keeps a constant rate.
+    func setTempoEnvelope(_ envelope: VinylTempoEnvelope?) { tempoEnvelope = envelope }
+
     func update(playing: Bool, visible: Bool, trackIdentity: String? = nil, bpm: Int? = nil,
                 position: TimeInterval? = nil, duration: TimeInterval? = nil) {
         if geometry == nil { layoutSubtreeIfNeeded() }
-        let tempo = bpm.flatMap { $0 > 0 ? $0 : nil } ?? Self.referenceBPM
-        let speed = Float(tempo) / Float(Self.referenceBPM)
-        let stateChanged = self.playing != playing
-        let identityChanged = self.trackIdentity != trackIdentity
-        let visibilityChanged = self.visible != visible
-        let presentationChanged = stateChanged || identityChanged || visibilityChanged || rotationSpeed != speed
         let now = CACurrentMediaTime()
+        let identityChanged = self.trackIdentity != trackIdentity
+        let tempo = bpm.flatMap { $0 > 0 ? $0 : nil } ?? Self.referenceBPM
+        // Quantized so that tiny curve differences never cause a layer commit.
+        let rhythm: Float = tempoEnvelope.map { envelope -> Float in
+            let factor = envelope.factor(at: position ?? (identityChanged ? 0 : playbackClock.position(at: now)))
+            return Float((factor * 100).rounded() / 100)
+        } ?? 1
+        let speed = Float(tempo) / Float(Self.referenceBPM) * rhythm
+        let stateChanged = self.playing != playing
+        let visibilityChanged = self.visible != visible
+        let presentationChanged = stateChanged || identityChanged || visibilityChanged
+        let speedChanged = rotationSpeed != speed
         let durationChanged = playbackClock.duration != duration
         let clockNeedsCorrection = playing && self.playing && position.map {
             abs($0 - playbackClock.position(at: now)) >= 0.2
         } == true
         let sampleChanged = durationChanged || playbackClock.samplePosition != position || clockNeedsCorrection
-        guard presentationChanged || sampleChanged else { return }
+        guard presentationChanged || sampleChanged || speedChanged else { return }
         // Let the existing sweep continue when the sampled position agrees with its clock.
         // Compare against the last scheduled sweep so small corrections cannot accumulate.
-        if !presentationChanged, playing, visible, cuePosition == nil, !durationChanged, !clockNeedsCorrection,
-           let position, position >= 0, position < playbackClock.validDuration {
+        // A rhythm change alone only rebases the record's layer clock.
+        let steadySample = playing && visible && cuePosition == nil && !durationChanged && !clockNeedsCorrection
+            && position.map { $0 >= 0 && $0 < playbackClock.validDuration } == true
+        if !presentationChanged, !sampleChanged || steadySample {
+            if speedChanged {
+                rotationSpeed = speed
+                applyRotationSpeed()
+            }
             return
         }
         let previousAngle = displayedNeedleAngle
@@ -336,9 +352,13 @@ final class VinylPlayerView: NSView {
     }
 
     private func updateAnimation(from previousAngle: Double? = nil, returning: Bool = false) {
+        applyRotationSpeed()
+        synchronizeTonearm(from: previousAngle, returning: returning)
+    }
+
+    private func applyRotationSpeed() {
         let reducedMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         setRotationSpeed(playing && visible && cuePosition != false && !reducedMotion ? rotationSpeed : 0)
-        synchronizeTonearm(from: previousAngle, returning: returning)
     }
 
     // Lift/park before pause and return to the saved groove before play.

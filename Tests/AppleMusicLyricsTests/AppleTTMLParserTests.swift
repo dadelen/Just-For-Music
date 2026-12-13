@@ -127,6 +127,17 @@ final class AppleTTMLParserTests: XCTestCase {
         XCTAssertEqual(document.floatingLines.map(\.isRightAligned), [false, false, true, true, false, false, true, true])
     }
 
+    func testLeadingBracketHarmonyKeepsItsOwnSpan() throws {
+        let ttml = """
+        <tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+          <p begin="1s" end="4s"><span begin="1s" end="2s">（回声）</span><span begin="2s" end="4s">主唱</span></p>
+        </div></body></tt>
+        """
+        let line = try XCTUnwrap(AppleTTMLParser.parse(ttml).lines.first)
+        XCTAssertEqual(line.words, [LyricWord(text: "主唱", start: 2, end: 4)])
+        XCTAssertEqual(line.harmonies.first?.words, [LyricWord(text: "（回声）", start: 1, end: 2)])
+    }
+
     func testFloatingHarmonyHidesRepeatedOuterBracketsAcrossTimedSpans() {
         let words = [
             LyricWord(text: "(", start: 1, end: 1.1),

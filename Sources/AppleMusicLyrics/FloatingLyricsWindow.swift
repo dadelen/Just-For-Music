@@ -47,7 +47,9 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
     private var resizePreviewTimer: Timer?
     private var restoringPosition = true
     private var positionSaveTimer: Timer?
+    private var lastUserRelativePosition: FloatingLyricsRelativePosition?
     private var latestStatus: AppStatus = .idle
+    private var vinylTempoKey: String?
     private var rendersContent = false
     private var screensAwake = true
     private var pendingOcclusionPause: DispatchWorkItem?
@@ -110,7 +112,7 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         controls.onNext = { [weak self] in self?.onNextTrack?() }
         canvas.onSeek = { [weak self] in self?.onSeek?($0) }
         applyPreferences()
-        restorePosition()
+        restorePosition(display: false)
         restoringPosition = false
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(accessibilityChanged), name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
@@ -134,8 +136,9 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
     }
 
     @objc private func screenChanged() {
+        cancelPendingPositionSave()
+        restorePosition(display: true)
         updateSizeLimits()
-        applyPreferredSize(display: false)
         canvas.refreshDisplayLink()
         onSizeChanged?()
     }
@@ -472,6 +475,7 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         // Use the same debounced visibility as the lyrics. Brief WindowServer
         // occlusion changes must not interrupt the record's rotation.
         let track = latestStatus.track
+        if !vinyl.isHidden { updateVinylTempo() }
         vinyl.allowsPlaybackControl = track != nil
         vinyl.update(playing: track?.state == .playing,
                      visible: panel.isVisible && rendersContent && !vinyl.isHidden,
@@ -479,6 +483,21 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
                      bpm: track?.bpm,
                      position: track?.position, duration: track?.duration)
         updateNeedleButtonPlacement()
+    }
+
+    /// Rebuilds the lyric rhythm curve only when the song or its timeline changes.
+    /// Translations replace text but keep timestamps, so they do not count.
+    private func updateVinylTempo() {
+        var key: String?
+        var source: (lines: [LyricLine], duration: TimeInterval)?
+        if case .showing(let track, let lyrics, _) = latestStatus, lyrics.isSynced, !lyrics.lines.isEmpty {
+            key = "\(track.identityKey)|\(lyrics.lines.count)|\(lyrics.lines[0].time)|"
+                + "\(lyrics.lines[lyrics.lines.count - 1].time)|\(Int(track.duration.rounded()))"
+            source = (lyrics.lines, track.duration)
+        }
+        guard key != vinylTempoKey else { return }
+        vinylTempoKey = key
+        vinyl.setTempoEnvelope(source.flatMap { VinylTempoEnvelope.make(lines: $0.lines, duration: $0.duration) })
     }
 
     func cueNeedle(ontoRecord: Bool) async { await vinyl.cueNeedle(ontoRecord: ontoRecord) }
@@ -532,7 +551,13 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
     }
 
     @objc private func screenPowerChanged(_ notification: Notification) {
-        screensAwake = notification.name == NSWorkspace.screensDidWakeNotification
+        let woke = notification.name == NSWorkspace.screensDidWakeNotification
+        screensAwake = woke
+        cancelPendingPositionSave()
+        if woke {
+            restorePosition(display: true)
+            updateSizeLimits()
+        }
         updateRenderingVisibility()
     }
 
@@ -692,8 +717,25 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
     }
 
     func windowDidChangeScreen(_ notification: Notification) {
-        updateSizeLimits()
-        applyPreferredSize(display: false)
+        guard !restoringPosition else {
+            updateSizeLimits()
+            canvas.refreshDisplayLink()
+            onSizeChanged?()
+            return
+        }
+        let userDragging = screensAwake && NSEvent.pressedMouseButtons != 0
+        if userDragging {
+            updateSizeLimits()
+            applyPreferredSize(display: false)
+        } else {
+            cancelPendingPositionSave()
+            if let screen = panel.screen {
+                applySavedRelativePosition(on: screen, display: true)
+            } else {
+                restorePosition(display: true)
+            }
+            updateSizeLimits()
+        }
         canvas.refreshDisplayLink()
         onSizeChanged?()
     }
@@ -738,11 +780,24 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
     }
 
     func windowDidMove(_ notification: Notification) {
+        guard !restoringPosition, screensAwake else { return }
         schedulePositionSave()
     }
 
+    private func withSuppressedPositionSave(_ body: () -> Void) {
+        let previous = restoringPosition
+        restoringPosition = true
+        defer { restoringPosition = previous }
+        body()
+    }
+
+    private func cancelPendingPositionSave() {
+        positionSaveTimer?.invalidate()
+        positionSaveTimer = nil
+    }
+
     private func schedulePositionSave() {
-        guard !restoringPosition else { return }
+        guard !restoringPosition, screensAwake else { return }
         // AppKit can send a burst of move notifications during a single drag.
         // Keep writes in the default run loop mode, after movement settles.
         let delay: TimeInterval = 0.25
@@ -760,8 +815,16 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         positionSaveTimer.invalidate()
         self.positionSaveTimer = nil
         guard let screen = panel.screen else { return }
+        let id = Self.displayID(for: screen)
+        let relative = FloatingLyricsRelativePosition.normalized(frame: panel.frame, in: screen.visibleFrame)
+        lastUserRelativePosition = relative
+
+        var relativePositions = AppPreferences.floatingLyricsRelativePositionsByDisplay
+        if relativePositions[id] != relative {
+            relativePositions[id] = relative
+            AppPreferences.floatingLyricsRelativePositionsByDisplay = relativePositions
+        }
         var frames = AppPreferences.floatingLyricsFramesByDisplay
-        let id = displayID(screen)
         let frame = NSStringFromRect(panel.frame)
         if frames[id] != frame {
             frames[id] = frame
@@ -772,30 +835,188 @@ final class FloatingLyricsController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func displayID(_ screen: NSScreen) -> String {
+    static func displayID(for screen: NSScreen) -> String {
+        if let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            let cgID = CGDirectDisplayID(number.uint32Value)
+            if let uuid = CGDisplayCreateUUIDFromDisplayID(cgID)?.takeRetainedValue(),
+               let uuidString = CFUUIDCreateString(nil, uuid) as String?,
+               !uuidString.isEmpty {
+                return uuidString
+            }
+            return String(number.uint32Value)
+        }
+        return screen.localizedName
+    }
+
+    static func legacyDisplayID(for screen: NSScreen) -> String {
         String(describing: screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] ?? screen.localizedName)
     }
 
-    private func restorePosition() {
-        let frames = AppPreferences.floatingLyricsFramesByDisplay
-        let screens = NSScreen.screens.sorted { displayID($0) == AppPreferences.floatingLyricsLastDisplay && displayID($1) != AppPreferences.floatingLyricsLastDisplay }
-        for screen in screens {
-            if let stored = frames[displayID(screen)] {
-                let frame = NSRectFromString(stored)
-                guard [frame.minX, frame.minY, frame.width, frame.height].allSatisfy(\.isFinite),
-                      frame.width > 0, frame.height > 0 else { continue }
-                panel.setFrameOrigin(frame.origin)
-                updateSizeLimits()
-                applyPreferredSize(display: false)
-                return
+    private func currentDisplayScreens() -> [FloatingLyricsDisplayScreen] {
+        let main = NSScreen.main
+        let ordered = NSScreen.screens.sorted { lhs, rhs in
+            (lhs == main) && (rhs != main)
+        }
+        return ordered.map {
+            FloatingLyricsDisplayScreen(
+                id: Self.displayID(for: $0),
+                legacyID: Self.legacyDisplayID(for: $0),
+                visibleFrame: $0.visibleFrame
+            )
+        }
+    }
+
+    private func restorePosition(display: Bool) {
+        let screens = currentDisplayScreens()
+        guard !screens.isEmpty else {
+            withSuppressedPositionSave { panel.center() }
+            return
+        }
+        let resolution = FloatingLyricsPlacementResolver.resolve(
+            screens: screens,
+            preferredDisplayID: AppPreferences.floatingLyricsLastDisplay,
+            relativePositions: AppPreferences.floatingLyricsRelativePositionsByDisplay,
+            legacyFrames: AppPreferences.floatingLyricsFramesByDisplay,
+            fallbackPosition: lastUserRelativePosition,
+            windowSize: AppPreferences.floatingLyricsSize(for: mode),
+            minimumSize: mode.minimumSize
+        )
+        guard let resolution else {
+            withSuppressedPositionSave { panel.center() }
+            return
+        }
+        if resolution.hasSavedOrInheritedPosition {
+            lastUserRelativePosition = resolution.relativePosition
+        }
+        withSuppressedPositionSave {
+            if panel.frame != resolution.frame {
+                panel.setFrame(resolution.frame, display: display)
+            }
+            updateSizeLimits()
+        }
+    }
+
+    private func applySavedRelativePosition(on screen: NSScreen, display: Bool) {
+        let displayScreen = FloatingLyricsDisplayScreen(
+            id: Self.displayID(for: screen),
+            legacyID: Self.legacyDisplayID(for: screen),
+            visibleFrame: screen.visibleFrame
+        )
+        let resolution = FloatingLyricsPlacementResolver.resolve(
+            screens: [displayScreen],
+            preferredDisplayID: displayScreen.id,
+            relativePositions: AppPreferences.floatingLyricsRelativePositionsByDisplay,
+            legacyFrames: AppPreferences.floatingLyricsFramesByDisplay,
+            fallbackPosition: lastUserRelativePosition,
+            windowSize: AppPreferences.floatingLyricsSize(for: mode),
+            minimumSize: mode.minimumSize
+        )
+        guard let resolution else { return }
+        withSuppressedPositionSave {
+            if panel.frame != resolution.frame {
+                panel.setFrame(resolution.frame, display: display)
             }
         }
-        panel.center()
     }
 
     private func constrainToScreen() {
         let frame = fittingFrame(panel.frame)
-        if frame != panel.frame { panel.setFrame(frame, display: false) }
+        if frame != panel.frame {
+            withSuppressedPositionSave { panel.setFrame(frame, display: false) }
+        }
+    }
+}
+
+struct FloatingLyricsDisplayScreen: Equatable, Sendable {
+    let id: String
+    let legacyID: String?
+    let visibleFrame: NSRect
+}
+
+struct FloatingLyricsPlacementResolution: Equatable, Sendable {
+    let screenID: String
+    let relativePosition: FloatingLyricsRelativePosition
+    let frame: NSRect
+    let hasSavedOrInheritedPosition: Bool
+}
+
+enum FloatingLyricsPlacementResolver {
+    static func resolve(
+        screens: [FloatingLyricsDisplayScreen],
+        preferredDisplayID: String?,
+        relativePositions: [String: FloatingLyricsRelativePosition],
+        legacyFrames: [String: String],
+        fallbackPosition: FloatingLyricsRelativePosition?,
+        windowSize: NSSize,
+        minimumSize: NSSize
+    ) -> FloatingLyricsPlacementResolution? {
+        guard !screens.isEmpty else { return nil }
+
+        let target: FloatingLyricsDisplayScreen = {
+            if let preferredDisplayID,
+               let matched = screens.first(where: { $0.id == preferredDisplayID || $0.legacyID == preferredDisplayID }) {
+                return matched
+            }
+            if let saved = screens.first(where: {
+                savedPosition(for: $0, relativePositions: relativePositions, legacyFrames: legacyFrames) != nil
+            }) {
+                return saved
+            }
+            return screens[0]
+        }()
+
+        let resolvedPosition: FloatingLyricsRelativePosition
+        let hasSavedOrInherited: Bool
+        if let saved = savedPosition(for: target, relativePositions: relativePositions, legacyFrames: legacyFrames) {
+            resolvedPosition = saved
+            hasSavedOrInherited = true
+        } else if let fallbackPosition {
+            resolvedPosition = fallbackPosition
+            hasSavedOrInherited = true
+        } else if let preferredDisplayID, let preferredRelative = relativePositions[preferredDisplayID] {
+            resolvedPosition = preferredRelative
+            hasSavedOrInherited = true
+        } else {
+            resolvedPosition = .centered
+            hasSavedOrInherited = false
+        }
+
+        let area = target.visibleFrame
+        let minWidth = min(minimumSize.width, area.width)
+        let minHeight = min(minimumSize.height, area.height)
+        let fittedSize = NSSize(
+            width: min(area.width, max(minWidth, windowSize.width)),
+            height: min(area.height, max(minHeight, windowSize.height))
+        )
+        let frame = resolvedPosition.resolvedFrame(size: fittedSize, in: area)
+        return FloatingLyricsPlacementResolution(
+            screenID: target.id,
+            relativePosition: resolvedPosition,
+            frame: frame,
+            hasSavedOrInheritedPosition: hasSavedOrInherited
+        )
+    }
+
+    private static func savedPosition(
+        for screen: FloatingLyricsDisplayScreen,
+        relativePositions: [String: FloatingLyricsRelativePosition],
+        legacyFrames: [String: String]
+    ) -> FloatingLyricsRelativePosition? {
+        if let position = relativePositions[screen.id] {
+            return position
+        }
+        if let legacyID = screen.legacyID, let position = relativePositions[legacyID] {
+            return position
+        }
+        let legacyKeys = [screen.id, screen.legacyID].compactMap { $0 }
+        for key in legacyKeys {
+            guard let stored = legacyFrames[key] else { continue }
+            let rect = NSRectFromString(stored)
+            guard [rect.minX, rect.minY, rect.width, rect.height].allSatisfy(\.isFinite),
+                  rect.width > 0, rect.height > 0 else { continue }
+            return FloatingLyricsRelativePosition.normalized(frame: rect, in: screen.visibleFrame)
+        }
+        return nil
     }
 }
 

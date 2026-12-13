@@ -220,7 +220,7 @@ enum AppleTTMLParser {
                 let text = words.map(\.text).joined()
                 if LyricLine.isParenthesizedVocal(text) {
                     role = role.harmonyRole
-                } else if let split = trailingHarmony(in: words, text: text), let start = split.harmony.first?.start {
+                } else if let split = bracketedHarmony(in: words, text: text), let start = split.harmony.first?.start {
                     words = split.lead
                     harmonies = [LyricHarmony(time: start, words: lyricWords(split.harmony))]
                 }
@@ -301,19 +301,20 @@ enum AppleTTMLParser {
         return result
     }
 
-    private static func trailingHarmony(in words: [MutableWord], text: String) -> (lead: [MutableWord], harmony: [MutableWord])? {
-        guard let boundary = LyricLine.trailingParenthesizedVocalStart(in: text),
-              text[..<boundary].contains(where: \.isLetter) else { return nil }
+    private static func bracketedHarmony(in words: [MutableWord], text: String) -> (lead: [MutableWord], harmony: [MutableWord])? {
+        let leading = LyricLine.leadingParenthesizedVocalEnd(in: text)
+        guard let boundary = leading ?? LyricLine.trailingParenthesizedVocalStart(in: text),
+              leading != nil || text[..<boundary].contains(where: \.isLetter) else { return nil }
         let offset = boundary.utf16Offset(in: text)
-        var lead: [MutableWord] = []
-        var harmony: [MutableWord] = []
+        var before: [MutableWord] = []
+        var after: [MutableWord] = []
         var remaining = offset
         for word in words {
             let length = word.text.utf16.count
             if remaining <= 0 {
-                harmony.append(word)
+                after.append(word)
             } else if remaining >= length {
-                lead.append(word)
+                before.append(word)
             } else {
                 let boundary = String.Index(utf16Offset: remaining, in: word.text)
                 let prefix = word.text[..<boundary]
@@ -321,14 +322,14 @@ enum AppleTTMLParser {
                 let sungLength = prefix.trimmingCharacters(in: .whitespacesAndNewlines).count
                 let fraction = Double(sungLength) / Double(sungLength + suffix.count)
                 let time = word.start + (word.end - word.start) * fraction
-                lead.append(MutableWord(text: String(prefix), start: word.start, end: time))
-                harmony.append(MutableWord(text: String(suffix), start: time, end: word.end, explicitEnd: word.explicitEnd))
+                before.append(MutableWord(text: String(prefix), start: word.start, end: time))
+                after.append(MutableWord(text: String(suffix), start: time, end: word.end, explicitEnd: word.explicitEnd))
             }
             remaining -= length
         }
-        trimEdges(of: &lead)
-        trimEdges(of: &harmony)
-        return (lead, harmony)
+        trimEdges(of: &before)
+        trimEdges(of: &after)
+        return leading == nil ? (before, after) : (after, before)
     }
 
     private static func trimEdges(of words: inout [MutableWord]) {

@@ -170,6 +170,19 @@ struct LyricLine: Equatable, Sendable, Identifiable {
         !harmonyBracketOffsets(in: text).isEmpty && text.contains(where: \.isLetter)
     }
 
+    static func leadingParenthesizedVocalEnd(in text: String) -> String.Index? {
+        guard let first = text.unicodeScalars.first(where: {
+            !CharacterSet.whitespacesAndNewlines.contains($0) && $0.properties.generalCategory != .format
+        }), first == "(" || first == "（" else { return nil }
+
+        return text.indices.reversed().lazy.map { text.index(after: $0) }.first { boundary in
+            let closingBracket = text[text.index(before: boundary)]
+            return (closingBracket == ")" || closingBracket == "）")
+                && isParenthesizedVocal(text[..<boundary])
+                && text[boundary...].contains(where: \.isLetter)
+        }
+    }
+
     static func trailingParenthesizedVocalStart(in text: String) -> String.Index? {
         text.indices.first { index in
             let character = text[index]

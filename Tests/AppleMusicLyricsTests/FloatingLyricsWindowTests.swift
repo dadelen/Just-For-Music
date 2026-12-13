@@ -66,6 +66,7 @@ final class FloatingLyricsWindowTests: XCTestCase {
         let originalMinimalSize = AppPreferences.floatingLyricsSize(for: .minimal)
         let originalLock = AppPreferences.floatingPositionLocked
         let originalFrames = AppPreferences.floatingLyricsFramesByDisplay
+        let originalRelativePositions = AppPreferences.floatingLyricsRelativePositionsByDisplay
         let originalDisplay = AppPreferences.floatingLyricsLastDisplay
         defer {
             AppPreferences.floatingLyricsMode = originalMode
@@ -73,6 +74,7 @@ final class FloatingLyricsWindowTests: XCTestCase {
             AppPreferences.setFloatingLyricsSize(originalMinimalSize, for: .minimal)
             AppPreferences.floatingPositionLocked = originalLock
             AppPreferences.floatingLyricsFramesByDisplay = originalFrames
+            AppPreferences.floatingLyricsRelativePositionsByDisplay = originalRelativePositions
             AppPreferences.floatingLyricsLastDisplay = originalDisplay
         }
         AppPreferences.floatingLyricsMode = .vinyl
@@ -80,6 +82,7 @@ final class FloatingLyricsWindowTests: XCTestCase {
         AppPreferences.setFloatingLyricsSize(FloatingLyricsMode.minimalSize, for: .minimal)
         AppPreferences.floatingPositionLocked = false
         AppPreferences.floatingLyricsFramesByDisplay = [:]
+        AppPreferences.floatingLyricsRelativePositionsByDisplay = [:]
 
         let controller = FloatingLyricsController()
         let fields = Mirror(reflecting: controller).children
@@ -276,17 +279,20 @@ final class FloatingLyricsWindowTests: XCTestCase {
         let originalMode = AppPreferences.floatingLyricsMode
         let originalSize = AppPreferences.floatingLyricsVinylSize
         let originalFrames = AppPreferences.floatingLyricsFramesByDisplay
+        let originalRelativePositions = AppPreferences.floatingLyricsRelativePositionsByDisplay
         let originalDisplay = AppPreferences.floatingLyricsLastDisplay
         let originalLock = AppPreferences.floatingPositionLocked
         defer {
             AppPreferences.floatingLyricsMode = originalMode
             AppPreferences.floatingLyricsVinylSize = originalSize
             AppPreferences.floatingLyricsFramesByDisplay = originalFrames
+            AppPreferences.floatingLyricsRelativePositionsByDisplay = originalRelativePositions
             AppPreferences.floatingLyricsLastDisplay = originalDisplay
             AppPreferences.floatingPositionLocked = originalLock
         }
         AppPreferences.floatingLyricsMode = .vinyl
         AppPreferences.floatingLyricsFramesByDisplay = [:]
+        AppPreferences.floatingLyricsRelativePositionsByDisplay = [:]
         AppPreferences.floatingPositionLocked = false
         let controller = FloatingLyricsController()
         let fields = Mirror(reflecting: controller).children
@@ -1444,9 +1450,11 @@ final class FloatingLyricsWindowTests: XCTestCase {
         _ = NSApplication.shared
         guard NSScreen.main != nil else { throw XCTSkip("Window positioning requires a screen") }
         let originalFrames = AppPreferences.floatingLyricsFramesByDisplay
+        let originalRelativePositions = AppPreferences.floatingLyricsRelativePositionsByDisplay
         let originalDisplay = AppPreferences.floatingLyricsLastDisplay
         defer {
             AppPreferences.floatingLyricsFramesByDisplay = originalFrames
+            AppPreferences.floatingLyricsRelativePositionsByDisplay = originalRelativePositions
             AppPreferences.floatingLyricsLastDisplay = originalDisplay
         }
 
@@ -1581,5 +1589,153 @@ final class FloatingLyricsWindowTests: XCTestCase {
         XCTAssertNotNil(wipeLayer.animation(forKey: "karaokeSweep"))
         canvas.setWindowVisible(false)
         XCTAssertNil(wipeLayer.animation(forKey: "karaokeSweep"))
+    }
+
+    func testRelativePositionPreservesPerDisplayLayoutAcrossReactivationAndDisplaySwitch() throws {
+        let builtIn = FloatingLyricsDisplayScreen(
+            id: "UUID-BUILTIN",
+            legacyID: "1",
+            visibleFrame: NSRect(x: 0, y: 40, width: 1512, height: 900)
+        )
+        let external = FloatingLyricsDisplayScreen(
+            id: "UUID-EXTERNAL",
+            legacyID: "2",
+            visibleFrame: NSRect(x: 1512, y: 0, width: 2560, height: 1415)
+        )
+        let externalRescaled = FloatingLyricsDisplayScreen(
+            id: "UUID-EXTERNAL",
+            legacyID: "7",
+            visibleFrame: NSRect(x: -1920, y: 0, width: 1920, height: 1055)
+        )
+        let brandNewDisplay = FloatingLyricsDisplayScreen(
+            id: "UUID-OFFICE",
+            legacyID: "9",
+            visibleFrame: NSRect(x: 0, y: 25, width: 3440, height: 1390)
+        )
+        let windowSize = NSSize(width: 640, height: 260)
+        let minimumSize = FloatingLyricsMode.minimumVinylSize
+
+        // Display A (bottom-left) and Display B (top-right) each store their own relative position.
+        let builtInPos = FloatingLyricsRelativePosition(x: 0.1, y: 0.15)
+        let externalPos = FloatingLyricsRelativePosition(x: 0.9, y: 0.85)
+        let saved: [String: FloatingLyricsRelativePosition] = [
+            builtIn.id: builtInPos,
+            external.id: externalPos
+        ]
+
+        // 1. Both displays connected, preferred is external -> placed at external's relative position.
+        let onExternal = try XCTUnwrap(FloatingLyricsPlacementResolver.resolve(
+            screens: [builtIn, external],
+            preferredDisplayID: external.id,
+            relativePositions: saved,
+            legacyFrames: [:],
+            fallbackPosition: nil,
+            windowSize: windowSize,
+            minimumSize: minimumSize
+        ))
+        XCTAssertEqual(onExternal.screenID, external.id)
+        XCTAssertEqual(onExternal.relativePosition, externalPos)
+        XCTAssertEqual(onExternal.frame, externalPos.resolvedFrame(size: windowSize, in: external.visibleFrame))
+
+        // 2. External display disconnects -> falls back to built-in using built-in's own saved relative position.
+        let whileDisconnected = try XCTUnwrap(FloatingLyricsPlacementResolver.resolve(
+            screens: [builtIn],
+            preferredDisplayID: external.id,
+            relativePositions: saved,
+            legacyFrames: [:],
+            fallbackPosition: externalPos,
+            windowSize: windowSize,
+            minimumSize: minimumSize
+        ))
+        XCTAssertEqual(whileDisconnected.screenID, builtIn.id)
+        XCTAssertEqual(whileDisconnected.relativePosition, builtInPos)
+        XCTAssertEqual(whileDisconnected.frame, builtInPos.resolvedFrame(size: windowSize, in: builtIn.visibleFrame))
+
+        // 3. External display reactivates with different coordinates, resolution, and CGDirectDisplayID ->
+        //    returns to external at its exact saved relative position.
+        let reactivated = try XCTUnwrap(FloatingLyricsPlacementResolver.resolve(
+            screens: [builtIn, externalRescaled],
+            preferredDisplayID: external.id,
+            relativePositions: saved,
+            legacyFrames: [:],
+            fallbackPosition: builtInPos,
+            windowSize: windowSize,
+            minimumSize: minimumSize
+        ))
+        XCTAssertEqual(reactivated.screenID, externalRescaled.id)
+        XCTAssertEqual(reactivated.relativePosition, externalPos)
+        XCTAssertEqual(reactivated.frame, externalPos.resolvedFrame(size: windowSize, in: externalRescaled.visibleFrame))
+
+        // 4. Switching to an unseen display inherits the active relative position instead of clamping old coordinates.
+        let onNewDisplay = try XCTUnwrap(FloatingLyricsPlacementResolver.resolve(
+            screens: [brandNewDisplay],
+            preferredDisplayID: external.id,
+            relativePositions: saved,
+            legacyFrames: [:],
+            fallbackPosition: externalPos,
+            windowSize: windowSize,
+            minimumSize: minimumSize
+        ))
+        XCTAssertEqual(onNewDisplay.screenID, brandNewDisplay.id)
+        XCTAssertEqual(onNewDisplay.relativePosition, externalPos)
+        XCTAssertEqual(onNewDisplay.frame, externalPos.resolvedFrame(size: windowSize, in: brandNewDisplay.visibleFrame))
+    }
+
+    func testLegacyDisplayFrameMigratesToRelativePosition() throws {
+        let screen = FloatingLyricsDisplayScreen(
+            id: "UUID-LEGACY",
+            legacyID: "42",
+            visibleFrame: NSRect(x: 0, y: 25, width: 1440, height: 875)
+        )
+        let oldFrame = NSRect(x: 720, y: 500, width: 640, height: 260)
+        let resolved = try XCTUnwrap(FloatingLyricsPlacementResolver.resolve(
+            screens: [screen],
+            preferredDisplayID: "42",
+            relativePositions: [:],
+            legacyFrames: ["42": NSStringFromRect(oldFrame)],
+            fallbackPosition: nil,
+            windowSize: oldFrame.size,
+            minimumSize: FloatingLyricsMode.minimumVinylSize
+        ))
+        XCTAssertEqual(resolved.screenID, screen.id)
+        XCTAssertEqual(resolved.frame, oldFrame)
+    }
+
+    func testScreenParameterChangeRestoresSavedRelativePositionAndDiscardsTransientMove() throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main else { throw XCTSkip("Window positioning requires a screen") }
+        let originalFrames = AppPreferences.floatingLyricsFramesByDisplay
+        let originalRelativePositions = AppPreferences.floatingLyricsRelativePositionsByDisplay
+        let originalDisplay = AppPreferences.floatingLyricsLastDisplay
+        defer {
+            AppPreferences.floatingLyricsFramesByDisplay = originalFrames
+            AppPreferences.floatingLyricsRelativePositionsByDisplay = originalRelativePositions
+            AppPreferences.floatingLyricsLastDisplay = originalDisplay
+        }
+        AppPreferences.floatingLyricsFramesByDisplay = [:]
+        AppPreferences.floatingLyricsRelativePositionsByDisplay = [:]
+
+        let controller = FloatingLyricsController()
+        let panel = try XCTUnwrap(Mirror(reflecting: controller).children.first { $0.label == "panel" }?.value as? NSPanel)
+        let savedPosition = FloatingLyricsRelativePosition(x: 0.85, y: 0.2)
+        let displayID = FloatingLyricsController.displayID(for: screen)
+        let targetFrame = savedPosition.resolvedFrame(size: panel.frame.size, in: screen.visibleFrame)
+        panel.setFrameOrigin(targetFrame.origin)
+        controller.windowDidMove(Notification(name: NSWindow.didMoveNotification, object: panel))
+        controller.savePendingPosition()
+        XCTAssertEqual(AppPreferences.floatingLyricsLastDisplay, displayID)
+
+        let expectedSavedFrame = panel.frame
+        // Simulate WindowServer shifting the panel right before a display reactivation notification.
+        panel.setFrameOrigin(NSPoint(x: screen.visibleFrame.minX, y: screen.visibleFrame.minY))
+        controller.windowDidMove(Notification(name: NSWindow.didMoveNotification, object: panel))
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+
+        XCTAssertEqual(panel.frame.origin.x, expectedSavedFrame.origin.x, accuracy: 0.5)
+        XCTAssertEqual(panel.frame.origin.y, expectedSavedFrame.origin.y, accuracy: 0.5)
+        XCTAssertEqual(AppPreferences.floatingLyricsLastDisplay, displayID)
+        let persisted = try XCTUnwrap(AppPreferences.floatingLyricsRelativePositionsByDisplay[displayID])
+        XCTAssertEqual(persisted.x, savedPosition.x, accuracy: 0.01)
+        XCTAssertEqual(persisted.y, savedPosition.y, accuracy: 0.01)
     }
 }
